@@ -105,7 +105,7 @@ async function iniciarBot() {
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
         auth: state,
-        browser: Browsers.ubuntu('Chrome'),
+        browser: ['Ubuntu', 'Chrome', '20.0.04'],
         syncFullHistory: false,
         markOnlineOnConnect: false,
         connectTimeoutMs: 60000,
@@ -114,6 +114,7 @@ async function iniciarBot() {
 
     const numeroLimpio = limpiarNumero(process.env.NUMERO_WHATSAPP);
     let codigoSolicitadoEnEsteSocket = false;
+    let reconexionProgramada = false;
 
     async function solicitarCodigoSiCorresponde() {
         if (codigoSolicitadoEnEsteSocket || pidiendoCodigo || sock.authState.creds.registered) {
@@ -128,7 +129,7 @@ async function iniciarBot() {
         pidiendoCodigo = true;
         codigoSolicitadoEnEsteSocket = true;
         try {
-            await new Promise((r) => setTimeout(r, 2000));
+            await new Promise((r) => setTimeout(r, 3500));
             const code = await sock.requestPairingCode(numeroLimpio);
             pairingCodeActual = code?.match(/.{1,4}/g)?.join('-') || code;
             estadoConexion = `Esperando vinculación (${numeroLimpio})`;
@@ -159,15 +160,17 @@ async function iniciarBot() {
                 estadoConexion = `Reconectando (código ${statusCode || 'n/a'})...`;
             }
 
-            if (shouldReconnect) {
+            if (shouldReconnect && !reconexionProgramada) {
+                reconexionProgramada = true;
                 setTimeout(() => {
                     pidiendoCodigo = false;
                     iniciarBot();
-                }, 4000);
-            } else {
+                }, 6000);
+            } else if (!shouldReconnect) {
                 estadoConexion = 'Sesión cerrada. Reiniciá el servicio en Render.';
             }
         } else if (connection === 'open') {
+            reconexionProgramada = false;
             estadoConexion = '¡Conectado y listo! Mandá un video con .sticker';
             pairingCodeActual = 'VINCULADO ✅';
         }

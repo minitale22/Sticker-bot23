@@ -1,4 +1,11 @@
-// ... existing code ...
+{
+"name": "sticker-bot23",
+"version": "1.0.0",
+"description": "Bot de stickers animados con audio para WhatsApp",
+"main": "bot-sticker-audio.js",
+"scripts": {
+"start": "node bot-sticker-audio.js"
+},
 "dependencies": {
 "@ffmpeg-installer/ffmpeg": "^1.1.0",
 "@whiskeysockets/baileys": "^6.7.8",

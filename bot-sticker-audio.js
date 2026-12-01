@@ -1,16 +1,172 @@
-{
-"name": "stickersound-whatsapp-bot",
-"version": "1.0.0",
-"description": "Bot de WhatsApp para crear stickers animados con sonido",
-"main": "bot-sticker-audio.js",
-"scripts": {
-"start": "node bot-sticker-audio.js"
-},
-"dependencies": {
-"@ffmpeg-installer/ffmpeg": "^1.1.0",
-"@whiskeysockets/baileys": "^6.7.8",
-"express": "^4.19.2",
-"fluent-ffmpeg": "^2.1.3",
-"pino": "^9.3.2"
+/**
+ * BOT DE STICKERS CON AUDIO PARA WHATSAPP
+ * Funciona mediante vinculación por código de 8 dígitos
+ */
+
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    DisconnectReason,
+    fetchLatestBaileysVersion,
+    downloadMediaMessage
+} = require('@whiskeysockets/baileys');
+const pino = require('pino');
+const express = require('express');
+const ffmpeg = require('fluent-ffmpeg');
+const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
+const fs = require('fs');
+const path = require('path');
+
+ffmpeg.setFfmpegPath(ffmpegInstaller.path);
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+let pairingCodeActual = 'Esperando inicialización...';
+let estadoConexion = 'Iniciando...';
+
+app.get('/', (req, res) => {
+    res.send(`
+        <html lang="es">
+        <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>Bot StickerSound</title>
+            <style>
+                body { font-family: sans-serif; background: #0b141a; color: #e9edef; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; text-align: center; padding: 20px; }
+                .card { background: #111b21; border: 1px solid #222e35; padding: 24px; border-radius: 20px; max-width: 400px; width: 100%; }
+                .code { font-size: 28px; font-weight: bold; letter-spacing: 4px; color: #25d366; background: #202c33; padding: 14px; border-radius: 12px; margin: 16px 0; }
+                p { color: #8696a0; font-size: 14px; line-height: 1.5; }
+            </style>
+        </head>
+        <body>
+            <div class="card">
+                <h2>StickerSound Bot</h2>
+                <p>Estado: <strong>${estadoConexion}</strong></p>
+                <div class="code">${pairingCodeActual}</div>
+                <p>Abrí <b>WhatsApp → Dispositivos vinculados → Vincular con el número de teléfono</b> e ingresá este código.</p>
+            </div>
+        </body>
+        </html>
+    `);
+});
+
+app.listen(PORT, () => {
+    console.log(`Servidor web activo en puerto ${PORT}`);
+});
+
+const tempDir = path.join(__dirname, 'temp');
+if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir);
+
+function procesarVideoParaSticker(inputPath, webpPath, audioPath) {
+    return new Promise((resolve, reject) => {
+        ffmpeg(inputPath)
+            .setStartTime('00:00:00')
+            .setDuration(5)
+            .outputOptions([
+                '-vcodec', 'libwebp',
+                '-vf', "scale='min(512,iw)':min'(512,ih)':force_original_aspect_ratio=decrease,fps=15, pad=512:512:-1:-1:color=white@0.0, split [a][b]; [a] palettegen=reserve_transparent=on:transparency_color=ffffff [p]; [b][p] paletteuse",
+                '-loop', '0',
+                '-ss', '00:00:00',
+                '-t', '00:00:05',
+                '-preset', 'default',
+                '-an',
+                '-vsync', '0'
+            ])
+            .save(webpPath)
+            .on('end', () => {
+                ffmpeg(inputPath)
+                    .setDuration(5)
+                    .noVideo()
+                    .audioCodec('libopus')
+                    .audioBitrate('64k')
+                    .save(audioPath)
+                    .on('end', () => resolve({ hasAudio: true }))
+                    .on('error', () => resolve({ hasAudio: false }));
+            })
+            .on('error', (err) => reject(err));
+    });
 }
+
+async function iniciarBot() {
+    const { state, saveCreds } = await useMultiFileAuthState('sesion_whatsapp');
+    const { version } = await fetchLatestBaileysVersion();
+
+    const sock = makeWASocket({
+        version,
+        logger: pino({ level: 'silent' }),
+        printQRInTerminal: false,
+        auth: state,
+        browser: ['Ubuntu', 'Chrome', '20.0.04']
+    });
+
+    const NUMERO_TELEFONO = process.env.NUMERO_WHATSAPP || '5493810000000';
+
+    if (!sock.authState.creds.registered) {
+        setTimeout(async () => {
+            try {
+                const code = await sock.requestPairingCode(NUMERO_TELEFONO);
+                pairingCodeActual = code?.match(/.{1,4}/g)?.join('-') || code;
+                estadoConexion = 'Esperando vinculación';
+                console.log('CÓDIGO DE VINCULACIÓN:', pairingCodeActual);
+            } catch (err) {
+                console.error('Error pidiendo código:', err);
+            }
+        }, 4000);
+    }
+
+    sock.ev.on('connection.update', (update) => {
+        const { connection, lastDisconnect } = update;
+        if (connection === 'close') {
+            estadoConexion = 'Desconectado. Reconectando...';
+            const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
+            if (shouldReconnect) iniciarBot();
+        } else if (connection === 'open') {
+            estadoConexion = '¡Conectado y listo! Mandá un video con .sticker';
+            pairingCodeActual = 'VINCULADO ✅';
+        }
+    });
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('messages.upsert', async ({ messages }) => {
+        const msg = messages[0];
+        if (!msg.message) return;
+
+        const chatId = msg.key.remoteJid;
+        const videoMsg = msg.message.videoMessage;
+        const texto = videoMsg?.caption || msg.message.conversation || '';
+
+        if (videoMsg && texto.toLowerCase().includes('.sticker')) {
+            try {
+                await sock.sendMessage(chatId, { text: '⏳ Creando sticker con sonido...' }, { quoted: msg });
+
+                const buffer = await downloadMediaMessage(msg, 'buffer', {});
+                const id = Date.now();
+                const inputPath = path.join(tempDir, `${id}.mp4`);
+                const webpPath = path.join(tempDir, `${id}.webp`);
+                const audioPath = path.join(tempDir, `${id}.ogg`);
+
+                fs.writeFileSync(inputPath, buffer);
+                const { hasAudio } = await procesarVideoParaSticker(inputPath, webpPath, audioPath);
+
+                const payloadSticker = { sticker: fs.readFileSync(webpPath) };
+                if (hasAudio && fs.existsSync(audioPath)) {
+                    payloadSticker.audio = fs.readFileSync(audioPath);
+                    payloadSticker.mimetype = 'audio/ogg; codecs=opus';
+                }
+
+                await sock.sendMessage(chatId, payloadSticker, { quoted: msg });
+
+                [inputPath, webpPath, audioPath].forEach(f => {
+                    if (fs.existsSync(f)) fs.unlinkSync(f);
+                });
+            } catch (error) {
+                console.error('Error creando sticker:', error);
+                await sock.sendMessage(chatId, { text: '❌ Hubo un error procesando ese video.' }, { quoted: msg });
+            }
+        }
+    });
 }
+
+iniciarBot();

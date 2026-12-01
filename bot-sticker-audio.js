@@ -105,43 +105,65 @@ async function iniciarBot() {
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
         auth: state,
-        browser: Browsers.macOS('Desktop'),
+        browser: Browsers.ubuntu('Chrome'),
         syncFullHistory: false,
-        markOnlineOnConnect: false
+        markOnlineOnConnect: false,
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000
     });
 
     const numeroLimpio = limpiarNumero(process.env.NUMERO_WHATSAPP);
+    let codigoSolicitadoEnEsteSocket = false;
 
-    if (!sock.authState.creds.registered && !pidiendoCodigo) {
+    async function solicitarCodigoSiCorresponde() {
+        if (codigoSolicitadoEnEsteSocket || pidiendoCodigo || sock.authState.creds.registered) {
+            return;
+        }
         if (!numeroLimpio || numeroLimpio.length < 10) {
             estadoConexion = 'Falta configurar NUMERO_WHATSAPP válido en Render';
             pairingCodeActual = 'SIN NÚMERO';
-        } else {
-            pidiendoCodigo = true;
-            setTimeout(async () => {
-                try {
-                    const code = await sock.requestPairingCode(numeroLimpio);
-                    pairingCodeActual = code?.match(/.{1,4}/g)?.join('-') || code;
-                    estadoConexion = `Esperando vinculación (${numeroLimpio})`;
-                    console.log('CÓDIGO DE VINCULACIÓN:', pairingCodeActual);
-                } catch (err) {
-                    console.error('Error pidiendo código:', err);
-                    estadoConexion = 'Error generando código. Reintentando...';
-                } finally {
-                    pidiendoCodigo = false;
-                }
-            }, 3500);
+            return;
+        }
+
+        pidiendoCodigo = true;
+        codigoSolicitadoEnEsteSocket = true;
+        try {
+            await new Promise((r) => setTimeout(r, 2000));
+            const code = await sock.requestPairingCode(numeroLimpio);
+            pairingCodeActual = code?.match(/.{1,4}/g)?.join('-') || code;
+            estadoConexion = `Esperando vinculación (${numeroLimpio})`;
+            console.log('CÓDIGO DE VINCULACIÓN:', pairingCodeActual);
+        } catch (err) {
+            console.error('Error pidiendo código:', err?.message || err);
+            estadoConexion = 'Reintentando código de vinculación...';
+            codigoSolicitadoEnEsteSocket = false;
+        } finally {
+            pidiendoCodigo = false;
         }
     }
 
     sock.ev.on('connection.update', (update) => {
         const { connection, lastDisconnect } = update;
+
+        if (connection === 'connecting' && !sock.authState.creds.registered) {
+            solicitarCodigoSiCorresponde();
+        }
+
         if (connection === 'close') {
             const statusCode = lastDisconnect?.error?.output?.statusCode;
             const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-            estadoConexion = `Reconectando (código ${statusCode || 'n/a'})...`;
+
+            if (statusCode === 428) {
+                estadoConexion = 'WhatsApp cerró sesión previa (428), reconectando...';
+            } else {
+                estadoConexion = `Reconectando (código ${statusCode || 'n/a'})...`;
+            }
+
             if (shouldReconnect) {
-                setTimeout(() => iniciarBot(), 3000);
+                setTimeout(() => {
+                    pidiendoCodigo = false;
+                    iniciarBot();
+                }, 4000);
             } else {
                 estadoConexion = 'Sesión cerrada. Reiniciá el servicio en Render.';
             }

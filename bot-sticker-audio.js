@@ -13,6 +13,7 @@ const {
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const express = require('express');
+const QRCode = require('qrcode');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
 const fs = require('fs');
@@ -23,21 +24,24 @@ ffmpeg.setFfmpegPath(ffmpegInstaller.path);
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-let pairingCodeActual = 'Generando código...';
+let qrDataUrl = '';
 let estadoConexion = 'Iniciando...';
-let pidiendoCodigo = false;
 
 app.get('/', (req, res) => {
+    const qrSection = qrDataUrl
+        ? `<img src="${qrDataUrl}" alt="Código QR de WhatsApp" style="width:240px;height:240px;border-radius:16px;background:#fff;padding:10px;margin:16px auto;display:block;" />`
+        : `<div style="background:#202c33;color:#25d366;padding:16px;border-radius:12px;margin:16px 0;font-weight:bold;">Esperando QR o conexión...</div>`;
+
     res.send(`
         <html lang="es">
         <head>
             <meta charset="UTF-8">
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <title>Bot StickerSound</title>
+            <meta http-equiv="refresh" content="5">
+            <title>Bot StickerSound - QR</title>
             <style>
-                body { font-family: sans-serif; background: #0b141a; color: #e9edef; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; text-align: center; padding: 20px; }
+                body { font-family: sans-serif; background: #0b141a; color: #e9edef; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; margin: 0; text-align: center; padding: 20px; }
                 .card { background: #111b21; border: 1px solid #222e35; padding: 24px; border-radius: 20px; max-width: 400px; width: 100%; }
-                .code { font-size: 28px; font-weight: bold; letter-spacing: 4px; color: #25d366; background: #202c33; padding: 14px; border-radius: 12px; margin: 16px 0; }
                 p { color: #8696a0; font-size: 14px; line-height: 1.5; }
                 button { margin-top: 10px; background: #00a884; color: #111b21; border: none; padding: 10px 16px; border-radius: 10px; font-weight: bold; cursor: pointer; }
             </style>
@@ -46,9 +50,9 @@ app.get('/', (req, res) => {
             <div class="card">
                 <h2>StickerSound Bot</h2>
                 <p>Estado: <strong>${estadoConexion}</strong></p>
-                <div class="code">${pairingCodeActual}</div>
-                <p>Abrí <b>WhatsApp → Dispositivos vinculados → Vincular con el número de teléfono</b> e ingresá este código.</p>
-                <button onclick="location.reload()">Actualizar código</button>
+                ${qrSection}
+                <p>Abrí <b>WhatsApp → Dispositivos vinculados → Vincular un dispositivo</b> y escaneá el QR (la página se actualiza sola cada 5s).</p>
+                <button onclick="location.reload()">Actualizar ahora</button>
             </div>
         </body>
         </html>
@@ -112,50 +116,28 @@ async function iniciarBot() {
         defaultQueryTimeoutMs: 60000
     });
 
-    const numeroLimpio = limpiarNumero(process.env.NUMERO_WHATSAPP);
-    let codigoSolicitadoEnEsteSocket = false;
     let reconexionProgramada = false;
 
-    async function solicitarCodigoSiCorresponde() {
-        if (codigoSolicitadoEnEsteSocket || pidiendoCodigo || sock.authState.creds.registered) {
-            return;
-        }
-        if (!numeroLimpio || numeroLimpio.length < 10) {
-            estadoConexion = 'Falta configurar NUMERO_WHATSAPP válido en Render';
-            pairingCodeActual = 'SIN NÚMERO';
-            return;
-        }
+    sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
 
-        pidiendoCodigo = true;
-        codigoSolicitadoEnEsteSocket = true;
-        try {
-            await new Promise((r) => setTimeout(r, 3500));
-            const code = await sock.requestPairingCode(numeroLimpio);
-            pairingCodeActual = code?.match(/.{1,4}/g)?.join('-') || code;
-            estadoConexion = `Esperando vinculación (${numeroLimpio})`;
-            console.log('CÓDIGO DE VINCULACIÓN:', pairingCodeActual);
-        } catch (err) {
-            console.error('Error pidiendo código:', err?.message || err);
-            estadoConexion = 'Reintentando código de vinculación...';
-            codigoSolicitadoEnEsteSocket = false;
-        } finally {
-            pidiendoCodigo = false;
-        }
-    }
-
-    sock.ev.on('connection.update', (update) => {
-        const { connection, lastDisconnect } = update;
-
-        if (connection === 'connecting' && !sock.authState.creds.registered) {
-            solicitarCodigoSiCorresponde();
+        if (qr) {
+            try {
+                qrDataUrl = await QRCode.toDataURL(qr);
+                estadoConexion = 'Escaneá el código QR desde WhatsApp';
+                console.log('Nuevo código QR generado para vinculación.');
+            } catch (err) {
+                console.error('Error generando imagen QR:', err);
+            }
         }
 
         if (connection === 'close') {
+            qrDataUrl = '';
             const statusCode = lastDisconnect?.error?.output?.statusCode;
             const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
             if (statusCode === 428) {
-                estadoConexion = 'WhatsApp cerró sesión previa (428), reconectando...';
+                estadoConexion = 'WhatsApp cerró conexión (428), reconectando...';
             } else {
                 estadoConexion = `Reconectando (código ${statusCode || 'n/a'})...`;
             }
@@ -163,16 +145,16 @@ async function iniciarBot() {
             if (shouldReconnect && !reconexionProgramada) {
                 reconexionProgramada = true;
                 setTimeout(() => {
-                    pidiendoCodigo = false;
                     iniciarBot();
                 }, 6000);
             } else if (!shouldReconnect) {
                 estadoConexion = 'Sesión cerrada. Reiniciá el servicio en Render.';
             }
         } else if (connection === 'open') {
+            qrDataUrl = '';
             reconexionProgramada = false;
             estadoConexion = '¡Conectado y listo! Mandá un video con .sticker';
-            pairingCodeActual = 'VINCULADO ✅';
+            console.log('BOT VINCULADO Y CONECTADO A WHATSAPP');
         }
     });
 

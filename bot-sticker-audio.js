@@ -8,7 +8,8 @@ const {
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
-    downloadMediaMessage
+    downloadMediaMessage,
+    Browsers
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const express = require('express');
@@ -22,8 +23,9 @@ ffmpeg.setFfmpegPath(ffmpegInstaller.path);
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-let pairingCodeActual = 'Esperando inicialización...';
+let pairingCodeActual = 'Generando código...';
 let estadoConexion = 'Iniciando...';
+let pidiendoCodigo = false;
 
 app.get('/', (req, res) => {
     res.send(`
@@ -37,6 +39,7 @@ app.get('/', (req, res) => {
                 .card { background: #111b21; border: 1px solid #222e35; padding: 24px; border-radius: 20px; max-width: 400px; width: 100%; }
                 .code { font-size: 28px; font-weight: bold; letter-spacing: 4px; color: #25d366; background: #202c33; padding: 14px; border-radius: 12px; margin: 16px 0; }
                 p { color: #8696a0; font-size: 14px; line-height: 1.5; }
+                button { margin-top: 10px; background: #00a884; color: #111b21; border: none; padding: 10px 16px; border-radius: 10px; font-weight: bold; cursor: pointer; }
             </style>
         </head>
         <body>
@@ -45,6 +48,7 @@ app.get('/', (req, res) => {
                 <p>Estado: <strong>${estadoConexion}</strong></p>
                 <div class="code">${pairingCodeActual}</div>
                 <p>Abrí <b>WhatsApp → Dispositivos vinculados → Vincular con el número de teléfono</b> e ingresá este código.</p>
+                <button onclick="location.reload()">Actualizar código</button>
             </div>
         </body>
         </html>
@@ -88,6 +92,10 @@ function procesarVideoParaSticker(inputPath, webpPath, audioPath) {
     });
 }
 
+function limpiarNumero(raw) {
+    return String(raw || '').replace(/\D/g, '');
+}
+
 async function iniciarBot() {
     const { state, saveCreds } = await useMultiFileAuthState('sesion_whatsapp');
     const { version } = await fetchLatestBaileysVersion();
@@ -97,30 +105,46 @@ async function iniciarBot() {
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
         auth: state,
-        browser: ['Ubuntu', 'Chrome', '20.0.04']
+        browser: Browsers.macOS('Desktop'),
+        syncFullHistory: false,
+        markOnlineOnConnect: false
     });
 
-    const NUMERO_TELEFONO = process.env.NUMERO_WHATSAPP || '5493810000000';
+    const numeroLimpio = limpiarNumero(process.env.NUMERO_WHATSAPP);
 
-    if (!sock.authState.creds.registered) {
-        setTimeout(async () => {
-            try {
-                const code = await sock.requestPairingCode(NUMERO_TELEFONO);
-                pairingCodeActual = code?.match(/.{1,4}/g)?.join('-') || code;
-                estadoConexion = 'Esperando vinculación';
-                console.log('CÓDIGO DE VINCULACIÓN:', pairingCodeActual);
-            } catch (err) {
-                console.error('Error pidiendo código:', err);
-            }
-        }, 4000);
+    if (!sock.authState.creds.registered && !pidiendoCodigo) {
+        if (!numeroLimpio || numeroLimpio.length < 10) {
+            estadoConexion = 'Falta configurar NUMERO_WHATSAPP válido en Render';
+            pairingCodeActual = 'SIN NÚMERO';
+        } else {
+            pidiendoCodigo = true;
+            setTimeout(async () => {
+                try {
+                    const code = await sock.requestPairingCode(numeroLimpio);
+                    pairingCodeActual = code?.match(/.{1,4}/g)?.join('-') || code;
+                    estadoConexion = `Esperando vinculación (${numeroLimpio})`;
+                    console.log('CÓDIGO DE VINCULACIÓN:', pairingCodeActual);
+                } catch (err) {
+                    console.error('Error pidiendo código:', err);
+                    estadoConexion = 'Error generando código. Reintentando...';
+                } finally {
+                    pidiendoCodigo = false;
+                }
+            }, 3500);
+        }
     }
 
     sock.ev.on('connection.update', (update) => {
         const { connection, lastDisconnect } = update;
         if (connection === 'close') {
-            estadoConexion = 'Desconectado. Reconectando...';
-            const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-            if (shouldReconnect) iniciarBot();
+            const statusCode = lastDisconnect?.error?.output?.statusCode;
+            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+            estadoConexion = `Reconectando (código ${statusCode || 'n/a'})...`;
+            if (shouldReconnect) {
+                setTimeout(() => iniciarBot(), 3000);
+            } else {
+                estadoConexion = 'Sesión cerrada. Reiniciá el servicio en Render.';
+            }
         } else if (connection === 'open') {
             estadoConexion = '¡Conectado y listo! Mandá un video con .sticker';
             pairingCodeActual = 'VINCULADO ✅';
